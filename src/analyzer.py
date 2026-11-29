@@ -1,4 +1,5 @@
 import numpy as np
+import pandas as pd
 
 def create_study_habit_features(data):
     #extracting numpy array
@@ -251,3 +252,92 @@ def compare_standardized_influence(data):
 
 
 
+
+
+TIER_LABELS = ("Low", "Medium", "High")
+ALL_LABELS = ("Low", "Medium", "High", "All")
+
+
+def analyze_attendance_study_pivot(
+    data: pd.DataFrame,
+    study_low_max: float = 20.0,
+    study_med_max: float = 30.0,
+    pass_mark: float | None = None,
+) -> dict:
+    """Discretize attendance and study hours (Q8) and compute 3x3 failure-rate pivot table.
+
+    Attendance categories: Low (< 75%), Medium (75% through 85%), High (> 85%).
+    Study-hour cutoffs (default 20 and 30 hrs/week, near dataset tertiles):
+    Low (< 20), Medium (20 through 30), High (> 30).
+    Failure defaults to Pass_Fail == "Fail" (equivalent to Final_Exam_Score < 60 in this dataset).
+    """
+    if study_low_max <= 0 or study_med_max <= study_low_max:
+        raise ValueError("Require 0 < study_low_max < study_med_max.")
+
+    required = ["Attendance_Rate", "Study_Hours_per_Week"]
+    required.append("Final_Exam_Score" if pass_mark is not None else "Pass_Fail")
+    missing = [col for col in required if col not in data.columns]
+    if missing:
+        raise ValueError(f"Missing required column(s): {', '.join(missing)}")
+
+    df = data.copy()
+    if pass_mark is not None:
+        if pass_mark < 0:
+            raise ValueError("pass_mark cannot be negative.")
+        df["is_fail"] = (df["Final_Exam_Score"].astype(float) < pass_mark).astype(float)
+        failure_rule = f"Final_Exam_Score < {pass_mark:g}"
+    else:
+        labels = df["Pass_Fail"].astype(str).str.strip()
+        if not labels.isin(["Pass", "Fail"]).all():
+            raise ValueError("Pass_Fail must contain only 'Pass' and 'Fail'.")
+        df["is_fail"] = (labels == "Fail").astype(float)
+        failure_rule = "Pass_Fail == 'Fail'"
+
+    att_bins = [-np.inf, np.nextafter(75.0, -np.inf), 85.0, np.inf]
+    study_bins = [-np.inf, np.nextafter(study_low_max, -np.inf), study_med_max, np.inf]
+
+    df["Attendance_Category"] = pd.cut(
+        df["Attendance_Rate"].astype(float), bins=att_bins, labels=TIER_LABELS
+    )
+    df["Study_Hours_Category"] = pd.cut(
+        df["Study_Hours_per_Week"].astype(float), bins=study_bins, labels=TIER_LABELS
+    )
+
+    grouped = (
+        df.groupby(["Attendance_Category", "Study_Hours_Category"], observed=False)
+        .agg(
+            student_count=("is_fail", "count"),
+            failure_count=("is_fail", "sum"),
+            failure_rate_pct=(
+                "is_fail",
+                lambda s: round(float(s.mean() * 100), 2) if len(s) else np.nan,
+            ),
+        )
+    )
+
+    pivot = (
+        df.pivot_table(
+            index="Attendance_Category",
+            columns="Study_Hours_Category",
+            values="is_fail",
+            aggfunc="mean",
+            margins=True,
+            margins_name="All",
+            observed=False,
+        )
+        .reindex(index=ALL_LABELS, columns=ALL_LABELS)
+        .mul(100)
+        .round(2)
+    )
+
+    return {
+        "grouped_summary": grouped,
+        "failure_rate_pivot": pivot,
+        "attendance_cutoffs": {"Low": "< 75%", "Medium": "75% to 85%", "High": "> 85%"},
+        "study_hour_cutoffs": {
+            "Low": f"< {study_low_max:g}",
+            "Medium": f"{study_low_max:g} to {study_med_max:g}",
+            "High": f"> {study_med_max:g}",
+        },
+        "failure_definition": failure_rule,
+    }
