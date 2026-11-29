@@ -341,3 +341,61 @@ def analyze_attendance_study_pivot(
         },
         "failure_definition": failure_rule,
     }
+
+
+
+def analyze_student_improvement(data):
+    """
+    Q9:Wide-to-Long Academic Attribute Ranking via Melt
+    """
+
+    required_columns = [
+        "Student_ID",
+        "Study_Hours_per_Week",
+        "Attendance_Rate",
+        "Past_Exam_Scores",
+        "Final_Exam_Score"
+    ]
+
+    for column in required_columns:
+        if column not in data.columns:
+            raise ValueError(f"Missing required column: {column}")
+
+    df = data.copy()
+
+    df["Score_Improvement"] = (
+        df["Final_Exam_Score"] - df["Past_Exam_Scores"]
+    )
+
+    long_data = pd.melt(
+        df,
+        id_vars=["Student_ID", "Score_Improvement"],
+        value_vars=[
+            "Study_Hours_per_Week",
+            "Attendance_Rate",
+            "Past_Exam_Scores"
+        ],
+        var_name="Metric",
+        value_name="Value"
+    )
+
+    metric_summary = (
+        long_data.groupby("Metric")["Value"].agg(["mean", "min", "max"]).round(2)
+    )
+
+    top_five = (
+        df.nlargest(5, "Score_Improvement")[
+            [
+                "Student_ID",
+                "Past_Exam_Scores",
+                "Final_Exam_Score",
+                "Score_Improvement"
+            ]
+        ].reset_index(drop=True)
+    )
+
+    return {
+        "long_data": long_data,
+        "metric_summary": metric_summary,
+        "top_five_students": top_five
+    }
