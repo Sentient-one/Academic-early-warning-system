@@ -1,6 +1,7 @@
-"""Data ingestion, Q1 bounds validation, and Q3 early-warning utilities."""
+"""Data ingestion, Q1 bounds validation, Q2 curation/audit export, and Q3 early-warning utilities."""
 
 import csv
+from datetime import datetime
 import logging
 import math
 from pathlib import Path
@@ -8,6 +9,8 @@ from pathlib import Path
 import pandas as pd
 
 DEFAULT_RAW_DATA_PATH = Path("data/raw/student_performance_dataset.csv")
+DEFAULT_CLEAN_DATA_PATH = Path("data/processed/clean_student_analytics.csv")
+DEFAULT_AUDIT_LOG_PATH = Path("data/processed/student_analytics_audit.log")
 
 EXPECTED_COLUMNS = (
     "Student_ID",
@@ -29,6 +32,11 @@ NUMERIC_BOUNDS = {
     "Final_Exam_Score": (0.0, 100.0),
 }
 
+DUPLICATE_POLICY = (
+    "Keep the first valid occurrence for each Student_ID and reject subsequent "
+    "exact or conflicting duplicate occurrences."
+)
+
 logger = logging.getLogger(__name__)
 
 
@@ -44,16 +52,22 @@ def validate_record(record: dict[str, str]) -> dict:
             raise ValueError(f"{col} has non-finite value {cleaned[col]!r}")
         if not (low <= val <= high):
             raise ValueError(f"{col}={val:g} is outside [{low:g}, {high:g}]")
-        cleaned[col] = val
+        cleaned[col] = int(val) if col != "Attendance_Rate" and val.is_integer() else val
 
     return cleaned
 
 
-def read_and_audit_csv(input_path: str | Path = DEFAULT_RAW_DATA_PATH) -> dict:
-    """Read raw CSV line by line using open(), validate Q1 bounds, and log corrupt rows."""
+def read_and_audit_csv(
+    input_path: str | Path = DEFAULT_RAW_DATA_PATH,
+    deduplicate: bool = False,
+) -> dict:
+    """Read raw CSV line by line using open(), validate Q1 bounds, and optionally detect duplicates."""
     valid_records = []
     rejected_records = []
+    seen_records: dict[str, dict] = {}
     total_rows = 0
+    invalid_count = 0
+    duplicate_count = 0
 
     try:
         with open(input_path, mode="r", encoding="utf-8", newline="") as file_handle:
@@ -72,6 +86,8 @@ def read_and_audit_csv(input_path: str | Path = DEFAULT_RAW_DATA_PATH) -> dict:
             for line_num, raw_line in enumerate(file_handle, start=2):
                 total_rows += 1
                 line = raw_line.rstrip("\r\n")
+                student_id = None
+
                 try:
                     if not line.strip():
                         raise ValueError("Empty or blank line")
@@ -80,30 +96,123 @@ def read_and_audit_csv(input_path: str | Path = DEFAULT_RAW_DATA_PATH) -> dict:
                         raise ValueError(
                             f"Expected {len(header)} columns, found {len(fields)}"
                         )
-                    valid_records.append(validate_record(dict(zip(header, fields))))
+                    raw_record = dict(zip(header, fields))
+                    student_id = raw_record.get("Student_ID", "").strip() or None
+                    validated = validate_record(raw_record)
                 except (ValueError, csv.Error) as exc:
+                    invalid_count += 1
                     logger.warning("Line %d rejected: %s", line_num, exc)
                     rejected_records.append(
-                        {"line_number": line_num, "raw_line": line, "reason": str(exc)}
+                        {
+                            "line_number": line_num,
+                            "student_id": student_id,
+                            "category": "INVALID",
+                            "reason": str(exc),
+                            "raw_line": line,
+                        }
                     )
+                    continue
+
+                if deduplicate:
+                    sid = validated["Student_ID"]
+                    if sid in seen_records:
+                        dup_type = (
+                            "exact duplicate"
+                            if validated == seen_records[sid]
+                            else "conflicting record"
+                        )
+                        reason = f"Duplicate Student_ID ({dup_type}; retained first occurrence)"
+                        duplicate_count += 1
+                        logger.warning("Line %d rejected (%s): %s", line_num, sid, reason)
+                        rejected_records.append(
+                            {
+                                "line_number": line_num,
+                                "student_id": sid,
+                                "category": "DUPLICATE",
+                                "reason": reason,
+                                "raw_line": line,
+                            }
+                        )
+                        continue
+                    seen_records[sid] = validated
+
+                valid_records.append(validated)
     except FileNotFoundError:
         logger.error("Input CSV file not found: %s", input_path)
         raise
 
     logger.info(
-        "Q1 audit complete for %s | total=%d | accepted=%d | rejected=%d",
+        "Audit complete for %s | total=%d | accepted=%d | rejected=%d (invalid=%d, duplicate=%d)",
         input_path,
         total_rows,
         len(valid_records),
         len(rejected_records),
+        invalid_count,
+        duplicate_count,
     )
     return {
         "total_rows": total_rows,
         "accepted_count": len(valid_records),
         "rejected_count": len(rejected_records),
+        "invalid_count": invalid_count,
+        "duplicate_count": duplicate_count,
         "valid_records": valid_records,
         "rejected_records": rejected_records,
     }
+
+
+def export_clean_student_data(
+    input_path: str | Path = DEFAULT_RAW_DATA_PATH,
+    output_csv_path: str | Path = DEFAULT_CLEAN_DATA_PATH,
+    audit_log_path: str | Path = DEFAULT_AUDIT_LOG_PATH,
+) -> dict:
+    """Run Q1+Q2 validation and deduplication, then write clean CSV and audit log."""
+    in_path = Path(input_path)
+    out_csv = Path(output_csv_path)
+    audit_log = Path(audit_log_path)
+
+    if out_csv.resolve() == in_path.resolve():
+        raise ValueError("Output CSV path must not overwrite the raw input CSV.")
+
+    summary = read_and_audit_csv(input_path=in_path, deduplicate=True)
+
+    out_csv.parent.mkdir(parents=True, exist_ok=True)
+    with open(out_csv, mode="w", encoding="utf-8", newline="") as csv_file:
+        writer = csv.DictWriter(csv_file, fieldnames=EXPECTED_COLUMNS)
+        writer.writeheader()
+        writer.writerows(summary["valid_records"])
+
+    audit_log.parent.mkdir(parents=True, exist_ok=True)
+    with open(audit_log, mode="w", encoding="utf-8") as log_file:
+        log_file.write("Student Analytics Ingestion Audit Report\n")
+        log_file.write("=" * 45 + "\n")
+        log_file.write(f"Generated at       : {datetime.now().isoformat(timespec='seconds')}\n")
+        log_file.write(f"Input file         : {in_path}\n")
+        log_file.write(f"Clean output CSV   : {out_csv}\n")
+        log_file.write(f"Duplicate policy   : {DUPLICATE_POLICY}\n\n")
+        log_file.write("Summary Counts\n")
+        log_file.write("-" * 45 + "\n")
+        log_file.write(f"Total input rows   : {summary['total_rows']}\n")
+        log_file.write(f"Retained clean rows: {summary['accepted_count']}\n")
+        log_file.write(f"Total rejected rows: {summary['rejected_count']}\n")
+        log_file.write(f"  - Invalid/corrupt: {summary['invalid_count']}\n")
+        log_file.write(f"  - Duplicate IDs  : {summary['duplicate_count']}\n\n")
+        log_file.write("Rejected Records\n")
+        log_file.write("-" * 45 + "\n")
+        if not summary["rejected_records"]:
+            log_file.write("None\n")
+        else:
+            for item in summary["rejected_records"]:
+                sid = item["student_id"] or "<unknown>"
+                log_file.write(
+                    f"Line {item['line_number']} | {item['category']} | "
+                    f"Student_ID={sid} | {item['reason']} | raw={item['raw_line']}\n"
+                )
+
+    logger.info("Exported clean CSV to %s and audit log to %s", out_csv, audit_log)
+    summary["output_csv_path"] = str(out_csv)
+    summary["audit_log_path"] = str(audit_log)
+    return summary
 
 
 class AcademicEarlyWarningSystem:
@@ -156,10 +265,12 @@ class AcademicEarlyWarningSystem:
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(levelname)s | %(message)s")
     try:
-        summary = read_and_audit_csv()
+        summary = export_clean_student_data()
         print(
             f"Audited {summary['total_rows']} rows: "
-            f"{summary['accepted_count']} valid, {summary['rejected_count']} rejected."
+            f"{summary['accepted_count']} retained, "
+            f"{summary['rejected_count']} rejected "
+            f"({summary['invalid_count']} invalid, {summary['duplicate_count']} duplicates)."
         )
     except (FileNotFoundError, ValueError) as err:
         print(f"Audit aborted: {err}")
