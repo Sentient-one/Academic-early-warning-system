@@ -26,12 +26,6 @@ def plot_actual_vs_predicted(actual_scores, predicted_scores):
     plt.show()
 
 
-# plot_actual_vs_predicted(
-#     df["Final_Exam_Score"],
-#     df["predicted_final_score"])
-# 
-
-
 # seaborn-heatmap
 def plot_correlation_heatmap(df):
     """
@@ -58,18 +52,31 @@ def plot_correlation_heatmap(df):
     plt.show()
 
 
+def add_performance_tier(df):
+    result = df.copy()
+
+    result["performance_tier"] = pd.cut(
+        result["Final_Exam_Score"],
+        bins=[-float("inf"), 50, 70, float("inf")],
+        labels=["At-Risk", "Pass", "Distinction"],
+        right=False
+    )
+
+    return result
+
+
 #seaborn-jointplot
 def plot_attendance_vs_study_hours(df):
     """
     Plot the relationship between attendance and study hours.
     """
+    df = add_performance_tier(df)
 
     joint = sns.jointplot(
         data=df,
         x = "Study_Hours_per_Week",
         y= "Attendance_Rate",
-        #hue = "performance_tier",
-        hue = "Pass_Fail",
+        hue = "performance_tier",
         kind = "scatter",
         height = 7
     )
@@ -83,14 +90,15 @@ def create_dashboard(df):
     """
     Create an interactive academic performance dashboard.
     """
+    df = add_performance_tier(df)
 
     #risk filter
     fig = px.scatter(
         df,
         x = "Study_Hours_per_Week",
         y = "Final_Exam_Score",
-        color = "Pass_Fail",
-        #color = "performance_tier",
+        #color = "Pass_Fail",
+        color = "performance_tier",
         symbol = "Gender",
         hover_data = ["Student_ID", "Attendance_Rate", "Past_Exam_Scores"],
         title = "Academic Performance Dashboard",
